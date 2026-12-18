@@ -11,6 +11,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Smartphone,
+  X,
 } from "lucide-react";
 import {
   DEPTH_OPTIONS,
@@ -31,14 +32,131 @@ import {
   PWAInstallButton,
 } from "./components/PWAControls";
 
-function base64ToWavUrl(base64: string, mimeType: string): string {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
+const BRAND_LOGO_URL = "/assets/aistudio/file_0000000079fc821085ad4fa5c0317ba3_c4af7320.png";
+
+function splitScriptForTransport(text: string, maxChars = 4500): string[] {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const blocks = trimmed.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const block of blocks) {
+    if (block.length > maxChars) {
+      if (current) {
+        chunks.push(current);
+        current = "";
+      }
+      const sentences = block.split(/(?<=[।.!?])\s+/);
+      let sBuf = "";
+      for (const s of sentences) {
+        if ((sBuf + " " + s).trim().length > maxChars && sBuf) {
+          chunks.push(sBuf.trim());
+          sBuf = s;
+        } else {
+          sBuf = sBuf ? `${sBuf} ${s}` : s;
+        }
+      }
+      if (sBuf.trim()) chunks.push(sBuf.trim());
+      continue;
+    }
+
+    if ((current + "\n\n" + block).trim().length > maxChars && current) {
+      chunks.push(current);
+      current = block;
+    } else {
+      current = current ? `${current}\n\n${block}` : block;
+    }
   }
-  const blob = new Blob([bytes], { type: mimeType || "audio/wav" });
-  return URL.createObjectURL(blob);
+
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [trimmed];
+}
+
+function parseWavPcmClient(buffer: ArrayBuffer): {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+  pcm: Uint8Array;
+} {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+  let pcm: Uint8Array | null = null;
+
+  if (buffer.byteLength < 44) {
+    return { sampleRate, numChannels, bitsPerSample, pcm: bytes };
+  }
+
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const id = String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+    const size = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(buffer.byteLength, dataStart + size);
+
+    if (id === "fmt " && size >= 16 && dataStart + 16 <= buffer.byteLength) {
+      numChannels = view.getUint16(dataStart + 2, true);
+      sampleRate = view.getUint32(dataStart + 4, true);
+      bitsPerSample = view.getUint16(dataStart + 14, true);
+    } else if (id === "data") {
+      pcm = bytes.subarray(dataStart, dataEnd);
+      break;
+    }
+
+    offset = dataStart + size + (size % 2);
+  }
+
+  return {
+    sampleRate,
+    numChannels,
+    bitsPerSample,
+    pcm: pcm ?? bytes.subarray(44),
+  };
+}
+
+function mergeWavBlobs(buffers: ArrayBuffer[]): Blob {
+  if (buffers.length === 1) {
+    return new Blob([buffers[0]], { type: "audio/wav" });
+  }
+  const parts = buffers.map(parseWavPcmClient);
+  const first = parts[0];
+  const totalPcmBytes = parts.reduce((sum, p) => sum + p.pcm.byteLength, 0);
+  const merged = new Uint8Array(44 + totalPcmBytes);
+  const view = new DataView(merged.buffer);
+
+  const byteRate = (first.sampleRate * first.numChannels * first.bitsPerSample) / 8;
+  const blockAlign = (first.numChannels * first.bitsPerSample) / 8;
+
+  merged.set([0x52, 0x49, 0x46, 0x46], 0);
+  view.setUint32(4, 36 + totalPcmBytes, true);
+  merged.set([0x57, 0x41, 0x56, 0x45], 8);
+  merged.set([0x66, 0x6d, 0x74, 0x20], 12);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, first.numChannels, true);
+  view.setUint32(24, first.sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, first.bitsPerSample, true);
+  merged.set([0x64, 0x61, 0x74, 0x61], 36);
+  view.setUint32(40, totalPcmBytes, true);
+
+  let writeOffset = 44;
+  for (const part of parts) {
+    merged.set(part.pcm, writeOffset);
+    writeOffset += part.pcm.byteLength;
+  }
+
+  return new Blob([merged], { type: "audio/wav" });
 }
 
 function estimateNepaliDurationSeconds(text: string): number {
@@ -53,6 +171,46 @@ function formatDurationBadge(seconds: number): string {
   const secs = Math.round(seconds % 60);
   if (mins === 0) return `${secs}s`;
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+interface ApiErrorPayload {
+  code?: string;
+  message?: string;
+  resetAt?: string;
+  limit?: number;
+  retryAfterSeconds?: number;
+}
+
+function clearLegacyDailyLocks() {
+  try {
+    window.localStorage.removeItem("dailyQuotaResetAt");
+    window.localStorage.removeItem("dailyQuotaResetAt_v2");
+  } catch {
+    // Ignore storage failures in restricted browsers
+  }
+}
+
+function formatApiErrorMessage(
+  errorField: string | ApiErrorPayload | undefined,
+  status: number
+): string {
+  if (typeof errorField === "string" && errorField.trim().length > 0) {
+    return errorField;
+  }
+
+  if (errorField && typeof errorField === "object") {
+    if (typeof errorField.message === "string" && errorField.message.trim().length > 0) {
+      return errorField.message;
+    }
+
+    if (errorField.code === "RATE_LIMIT_EXCEEDED" || errorField.code === "DAILY_QUOTA_EXHAUSTED") {
+      return "Upstream speech quota is currently full. Please try again in a moment.";
+    }
+  }
+
+  return status
+    ? `Narration service error (${status}). Please try again in a moment.`
+    : "Speech generation failed.";
 }
 
 export default function App() {
@@ -72,7 +230,6 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [activePassageIndex, setActivePassageIndex] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [cooldownSec, setCooldownSec] = useState<number>(0);
   const [currentAudioUrl, setCurrentAudioUrl] = useState<string | null>(null);
   const [currentTakeTitle, setCurrentTakeTitle] = useState<string>(initialStory.nepaliTitle);
   const [takes, setTakes] = useState<NarrationTake[]>([]);
@@ -82,20 +239,16 @@ export default function App() {
   const createdUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
+    clearLegacyDailyLocks();
+  }, []);
+
+  useEffect(() => {
     return () => {
       for (const url of createdUrlsRef.current) {
         URL.revokeObjectURL(url);
       }
     };
   }, []);
-
-  useEffect(() => {
-    if (cooldownSec <= 0) return;
-    const timer = window.setInterval(() => {
-      setCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [cooldownSec]);
 
   const activePreset: StoryPreset = useMemo(() => {
     return STORY_PRESETS.find((s) => s.id === selectedPresetId) ?? STORY_PRESETS[0];
@@ -116,6 +269,88 @@ export default function App() {
   const charCount = scriptText.length;
   const estimatedSeconds = useMemo(() => estimateNepaliDurationSeconds(scriptText), [scriptText]);
 
+  const synthesizeChunkOnce = useCallback(
+    async (chunkText: string, signal: AbortSignal): Promise<ArrayBuffer> => {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "audio/wav, application/json",
+        },
+        body: JSON.stringify({
+          text: chunkText,
+          voiceName,
+          pacing,
+          depth,
+          customNote,
+        }),
+        signal,
+      });
+
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+
+      if (res.ok && contentType.includes("audio/")) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength <= 44) {
+          throw new Error("Narration service returned an empty audio file. Please try again.");
+        }
+        return buf;
+      }
+
+      const rawText = await res.text();
+      let payload: {
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string | ApiErrorPayload;
+        retryAfterSec?: number;
+      } | null = null;
+
+      if (rawText.trim().length > 0) {
+        try {
+          payload = JSON.parse(rawText);
+        } catch {
+          const transientErr = new Error(
+            res.ok
+              ? "Server returned an unexpected non-JSON response."
+              : `Narration service error (${res.status}). Please try again in a moment.`
+          ) as Error & { transient?: boolean };
+          if (res.status >= 502 && res.status <= 504) {
+            transientErr.transient = true;
+          }
+          throw transientErr;
+        }
+      }
+
+      if (!res.ok || !payload?.audioBase64) {
+        const errorObj =
+          payload?.error && typeof payload.error === "object" ? payload.error : null;
+        const code = errorObj?.code;
+        const parsedErrMsg = formatApiErrorMessage(payload?.error, res.status);
+        const err = new Error(parsedErrMsg) as Error & {
+          transient?: boolean;
+          retryDelayMs?: number;
+        };
+
+        if (code === "RATE_LIMIT_EXCEEDED" && (errorObj?.retryAfterSeconds ?? 15) <= 20) {
+          err.transient = true;
+          err.retryDelayMs = Math.min(20, Math.max(2, errorObj?.retryAfterSeconds ?? 8)) * 1000;
+        } else if (res.status >= 502 && res.status <= 504) {
+          err.transient = true;
+          err.retryDelayMs = 1200;
+        }
+        throw err;
+      }
+
+      const binaryString = atob(payload.audioBase64);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      return bytes.buffer;
+    },
+    [voiceName, pacing, depth, customNote]
+  );
+
   const synthesizeScript = useCallback(
     async (textToRead: string, label: string, passageIdx: number | null) => {
       const cleaned = textToRead.trim();
@@ -129,71 +364,36 @@ export default function App() {
       setErrorMsg(null);
 
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 120000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 300000);
 
       try {
-        const res = await fetch("/api/tts", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "audio/wav, application/json",
-          },
-          body: JSON.stringify({
-            text: textToRead,
-            voiceName,
-            pacing,
-            depth,
-            customNote,
-          }),
-          signal: controller.signal,
-        });
+        const chunks = splitScriptForTransport(cleaned);
+        const wavBuffers: ArrayBuffer[] = [];
 
-        const contentType = (res.headers.get("content-type") || "").toLowerCase();
-        let audioUrl: string;
-
-        if (res.ok && contentType.includes("audio/")) {
-          const audioBlob = await res.blob();
-          if (audioBlob.size <= 44) {
-            throw new Error("Narration service returned an empty audio file. Please try again.");
-          }
-          audioUrl = URL.createObjectURL(audioBlob);
-        } else {
-          const rawText = await res.text();
-          let payload: {
-            audioBase64?: string;
-            mimeType?: string;
-            error?: string;
-            retryAfterSec?: number;
-            quotaExhausted?: boolean;
-          } | null = null;
-
-          if (rawText.trim().length > 0) {
-            try {
-              payload = JSON.parse(rawText);
-            } catch {
-              throw new Error(
-                res.ok
-                  ? "Server returned an unexpected non-JSON response."
-                  : `Narration service error (${res.status}). Please try again in a moment.`
-              );
+        for (const chunk of chunks) {
+          let buf: ArrayBuffer;
+          try {
+            buf = await synthesizeChunkOnce(chunk, controller.signal);
+          } catch (firstErr) {
+            const typed = firstErr as Error & {
+              transient?: boolean;
+              retryDelayMs?: number;
+            };
+            if (firstErr instanceof DOMException && firstErr.name === "AbortError") {
+              throw firstErr;
+            }
+            if (typed.transient || firstErr instanceof TypeError) {
+              await new Promise((r) => window.setTimeout(r, typed.retryDelayMs ?? 1200));
+              buf = await synthesizeChunkOnce(chunk, controller.signal);
+            } else {
+              throw firstErr;
             }
           }
-
-          if (!res.ok || !payload?.audioBase64) {
-            if (res.status === 429 && !payload?.quotaExhausted) {
-              setCooldownSec(payload?.retryAfterSec ?? 15);
-            }
-            throw new Error(
-              payload?.error ||
-                (res.status
-                  ? `Narration service error (${res.status}). Please try again in a moment.`
-                  : "Speech generation failed.")
-            );
-          }
-
-          audioUrl = base64ToWavUrl(payload.audioBase64, payload.mimeType || "audio/wav");
+          wavBuffers.push(buf);
         }
 
+        const mergedBlob = mergeWavBlobs(wavBuffers);
+        const audioUrl = URL.createObjectURL(mergedBlob);
         createdUrlsRef.current.push(audioUrl);
 
         setCurrentAudioUrl(audioUrl);
@@ -222,7 +422,8 @@ export default function App() {
             "Narration request timed out. Try narrating shorter paragraphs using Paragraph Focus mode."
           );
         } else {
-          const message = err instanceof Error ? err.message : "Unable to generate speech.";
+          const message =
+            err instanceof Error && err.message ? err.message : "Unable to generate speech.";
           setErrorMsg(message);
         }
       } finally {
@@ -231,7 +432,12 @@ export default function App() {
         setActivePassageIndex(null);
       }
     },
-    [voiceName, pacing, depth, customNote]
+    [
+      voiceName,
+      pacing,
+      depth,
+      synthesizeChunkOnce,
+    ]
   );
 
   const handleLoadPreset = (preset: StoryPreset) => {
@@ -271,15 +477,27 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col">
+    <div className="min-h-screen min-h-[100dvh] bg-[#09090B] text-zinc-100 flex flex-col">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 bg-[#09090B]/90 backdrop-blur-md border-b border-zinc-800/80">
-        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 bg-[#09090B]/90 backdrop-blur-md border-b border-zinc-800/80 pt-[env(safe-area-inset-top)]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
           <a
             href="#studio"
-            className="font-display text-2xl font-semibold tracking-tight text-zinc-50 whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 sm:gap-3 whitespace-nowrap shrink-0 group min-w-0"
           >
-            Katha Swar
+            <img
+              src={BRAND_LOGO_URL}
+              alt="Katha Swar by Pratham Dulal logo"
+              className="h-8 w-14 sm:h-9 sm:w-16 rounded-md object-cover border border-zinc-800/80 bg-[#09090B] shrink-0"
+            />
+            <span className="flex items-baseline gap-2 min-w-0">
+              <span className="font-display text-lg sm:text-2xl font-semibold tracking-tight text-zinc-50 truncate">
+                Katha Swar
+              </span>
+              <span className="hidden sm:inline text-xs font-medium text-zinc-400 group-hover:text-zinc-200 transition-colors">
+                by Pratham Dulal
+              </span>
+            </span>
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-zinc-400">
@@ -313,7 +531,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => synthesizeScript(scriptText, storyTitle || "Nepali Story", null)}
-              disabled={isGenerating || cooldownSec > 0 || !scriptText.trim()}
+              disabled={isGenerating || !scriptText.trim()}
               className="h-10 px-5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed inline-flex items-center gap-2"
             >
               {isGenerating && activePassageIndex === null ? (
@@ -321,8 +539,6 @@ export default function App() {
                   <Loader2 className="w-4 h-4 animate-spin" />
                   <span>Narrating...</span>
                 </>
-              ) : cooldownSec > 0 ? (
-                <span>Wait {cooldownSec}s</span>
               ) : (
                 <>
                   <Mic className="w-4 h-4" />
@@ -337,14 +553,26 @@ export default function App() {
       <main className="flex-1">
         {/* Studio Workspace */}
         <section id="studio" className="max-w-7xl mx-auto px-6 pt-10 pb-16">
-          {/* Editorial Intro Header */}
-          <div className="max-w-3xl mb-10">
-            <p className="text-xs text-zinc-400 mb-3 tracking-wide">
-              Nepali Storytelling Voice Studio · Gemini 3.8 Flash TTS · Verbatim Narration
-            </p>
-            <h1 className="font-display text-4xl sm:text-5xl font-semibold tracking-tight text-zinc-50 leading-[1.12] [text-wrap:balance]">
-              Intimate Nepali narration shaped by memory, longing, and quiet breath.
-            </h1>
+          {/* Editorial Intro Header + Brand Logo Showcase */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center mb-10">
+            <div className="lg:col-span-7">
+              <p className="text-xs text-zinc-400 mb-3 tracking-wide">
+                Katha Swar by Pratham Dulal · Nepali Storytelling Voice Studio · Verbatim Narration
+              </p>
+              <h1 className="font-display text-4xl sm:text-5xl font-semibold tracking-tight text-zinc-50 leading-[1.12] [text-wrap:balance]">
+                Intimate Nepali narration shaped by memory, longing, and quiet breath.
+              </h1>
+            </div>
+
+            <div className="lg:col-span-5">
+              <div className="aspect-[16/9] w-full rounded-2xl border border-zinc-800/80 bg-[#09090B] overflow-hidden">
+                <img
+                  src={BRAND_LOGO_URL}
+                  alt="Katha Swar — Nepali Storytelling Voice Studio, A Creative Studio by Pratham Dulal"
+                  className="w-full h-full object-contain"
+                />
+              </div>
+            </div>
           </div>
 
           {/* Asymmetric 2-Column Split */}
@@ -387,7 +615,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Smartphone className="w-3.5 h-3.5" />
-                      <span>Android App</span>
+                      <span>iOS &amp; Android App</span>
                     </button>
                     <button
                       type="button"
@@ -463,7 +691,7 @@ export default function App() {
                                   idx
                                 )
                               }
-                              disabled={isGenerating || cooldownSec > 0}
+                              disabled={isGenerating}
                               aria-label={`Narrate paragraph ${idx + 1}`}
                               className="mt-1 h-10 px-3 rounded-lg border border-zinc-800 text-xs font-medium text-zinc-300 hover:border-rose-500/60 hover:text-zinc-50 hover:bg-zinc-900 disabled:opacity-40 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
                             >
@@ -487,7 +715,7 @@ export default function App() {
                 <div className="flex items-center gap-2 font-mono tabular-nums">
                   <span>{wordCount} words</span>
                   <span aria-hidden="true">·</span>
-                  <span>{charCount} / 12,000 chars</span>
+                  <span>{charCount} chars</span>
                   <span aria-hidden="true">·</span>
                   <span>Est. {formatDurationBadge(estimatedSeconds)}</span>
                 </div>
@@ -541,10 +769,20 @@ export default function App() {
                   {errorMsg && (
                     <div
                       role="alert"
-                      className="p-3.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2.5"
+                      className="p-4 rounded-xl bg-zinc-950/90 border border-rose-500/35 text-xs text-zinc-200 flex items-start justify-between gap-3 leading-relaxed"
                     >
-                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                      <span>{errorMsg}</span>
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                        <span>{errorMsg}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setErrorMsg(null)}
+                        aria-label="Dismiss notice"
+                        className="text-zinc-500 hover:text-zinc-200 transition-colors shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   )}
 
@@ -553,7 +791,7 @@ export default function App() {
                     onClick={() =>
                       synthesizeScript(scriptText, storyTitle || "Nepali Story", null)
                     }
-                    disabled={isGenerating || cooldownSec > 0 || !scriptText.trim()}
+                    disabled={isGenerating || !scriptText.trim()}
                     className="w-full h-11 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-sm font-medium text-white transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
                   >
                     {isGenerating && activePassageIndex === null ? (
@@ -561,8 +799,6 @@ export default function App() {
                         <Loader2 className="w-4 h-4 animate-spin" />
                         <span>Recording Narration...</span>
                       </>
-                    ) : cooldownSec > 0 ? (
-                      <span>Wait {cooldownSec}s before retrying...</span>
                     ) : (
                       <>
                         <Mic className="w-4 h-4" />
@@ -610,7 +846,7 @@ export default function App() {
                         id="pacing-select"
                         value={pacing}
                         onChange={(e) => setPacing(e.target.value as PacingOption)}
-                        className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800/80 text-xs text-zinc-200 focus:outline-none focus:border-zinc-600"
+                        className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800/80 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-zinc-600"
                       >
                         {PACING_OPTIONS.map((opt) => (
                           <option key={opt.id} value={opt.id}>
@@ -628,7 +864,7 @@ export default function App() {
                         id="depth-select"
                         value={depth}
                         onChange={(e) => setDepth(e.target.value as DepthOption)}
-                        className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800/80 text-xs text-zinc-200 focus:outline-none focus:border-zinc-600"
+                        className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800/80 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-zinc-600"
                       >
                         {DEPTH_OPTIONS.map((opt) => (
                           <option key={opt.id} value={opt.id}>
@@ -663,9 +899,8 @@ export default function App() {
                           value={customNote}
                           onChange={(e) => setCustomNote(e.target.value)}
                           rows={2}
-                          maxLength={400}
                           placeholder="Optional nuance (e.g., softer whisper on the final line, slightly longer pause after 'मौनता')..."
-                          className="w-full rounded-lg bg-zinc-950 border border-zinc-800/80 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-600 resize-none"
+                          className="w-full rounded-lg bg-zinc-950 border border-zinc-800/80 px-3 py-2 text-base sm:text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-600 resize-none"
                         />
                       </div>
                     )}
@@ -856,19 +1091,63 @@ export default function App() {
         </section>
       </main>
 
-      <footer className="border-t border-zinc-800/80 py-8">
-        <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
-          <span>Katha Swar — Nepali Love Story Voice Studio</span>
-          <div className="flex items-center gap-5">
-            <button
-              type="button"
-              onClick={() => setShowPlayStoreGuide(true)}
-              className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span>Android App &amp; Play Store</span>
-            </button>
-            <span>Powered by Gemini 3.8 Flash TTS</span>
+      <footer className="border-t border-zinc-800/80 py-10">
+        <div className="max-w-7xl mx-auto px-6 space-y-8">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8 text-xs text-zinc-400 leading-relaxed pb-8 border-b border-zinc-800/70">
+            <div className="space-y-2">
+              <h3 className="text-zinc-200 font-semibold">About Katha Swar</h3>
+              <p>
+                Katha Swar by Pratham Dulal is an independent Nepali storytelling voice studio built
+                for writers, narrators, and listeners of soulful Nepali prose and romantic stories.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <h3 className="text-zinc-200 font-semibold">Privacy &amp; Advertising</h3>
+              <p>
+                Nepali scripts entered in the studio are processed solely to synthesize your
+                requested audio narration. Third-party vendors, including Google AdSense, may use
+                cookies to serve ads based on your visits to this or other websites.
+              </p>
+            </div>
+            <div className="hidden space-y-2">
+              <h3 className="text-zinc-200 font-semibold">Terms &amp; Publisher Info</h3>
+              <p>
+                Recorded WAV takes stay in your browser session for playback and download. Publisher
+                authorization is published at{" "}
+                <a
+                  href="/ads.txt"
+                  className="text-zinc-200 underline underline-offset-4 hover:text-white transition-colors"
+                >
+                  /ads.txt
+                </a>
+                .
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
+            <div className="flex items-center gap-3">
+              <img
+                src={BRAND_LOGO_URL}
+                alt="Katha Swar by Pratham Dulal"
+                className="h-7 w-12 rounded object-cover border border-zinc-800/80 bg-[#09090B] shrink-0"
+              />
+              <span>
+                <strong className="font-medium text-zinc-300">Katha Swar by Pratham Dulal</strong> —
+                Nepali Love Story Voice Studio
+              </span>
+            </div>
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                onClick={() => setShowPlayStoreGuide(true)}
+                className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-100 transition-colors cursor-pointer"
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>iOS &amp; Android Apps</span>
+              </button>
+              <span>Powered by Gemini 3.8 Flash TTS</span>
+            </div>
           </div>
         </div>
       </footer>

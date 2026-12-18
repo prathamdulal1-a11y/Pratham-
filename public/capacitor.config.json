@@ -1,0 +1,18 @@
+{
+  "appId": "com.kathaswar.app",
+  "appName": "Katha Swar",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ais-pre-p5ac2jue5ksihmdvgns4ne-809710390087.europe-west2.run.app",
+    "cleartext": false
+  },
+  "ios": {
+    "contentInset": "automatic",
+    "backgroundColor": "#09090B",
+    "preferredContentMode": "mobile",
+    "allowsLinkPreview": false
+  },
+  "android": {
+    "backgroundColor": "#09090B"
+  }
+}

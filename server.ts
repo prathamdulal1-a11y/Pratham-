@@ -66,7 +66,7 @@ function buildStyleDirective(
   }
 
   if (customNote && customNote.trim().length > 0) {
-    modifiers.push(`Additional storyteller nuance: ${customNote.trim().slice(0, 400)}`);
+    modifiers.push(`Additional storyteller nuance: ${customNote.trim()}`);
   }
 
   return modifiers.join(" ");
@@ -92,9 +92,36 @@ async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function computeNextUtcMidnightIso(): string {
+  const now = new Date();
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0)
+  ).toISOString();
+}
+
+function parseJsonError(rawMessage: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(rawMessage) as Record<string, unknown>;
+  } catch {
+    const start = rawMessage.indexOf("{");
+    const end = rawMessage.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(rawMessage.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
 function extractErrorDetails(err: unknown): {
   status: number;
   message: string;
+  code?: string;
+  resetAt?: string;
+  limit?: number;
   retryAfterSec?: number;
   quotaExhausted?: boolean;
 } {
@@ -103,53 +130,92 @@ function extractErrorDetails(err: unknown): {
   const parsedStatus = statusMatch ? Number(statusMatch[1]) : 500;
 
   let upstreamMessage = rawMessage;
-  try {
-    const parsed = JSON.parse(rawMessage);
-    if (parsed?.error?.message) {
-      upstreamMessage = String(parsed.error.message);
+  let parsedCode: string | undefined;
+  let parsedResetAt: string | undefined;
+  let parsedLimit: number | undefined;
+
+  const parsed = parseJsonError(rawMessage);
+  const errObj =
+    parsed && typeof parsed.error === "object" && parsed.error !== null
+      ? (parsed.error as Record<string, unknown>)
+      : parsed;
+
+  if (errObj) {
+    if (typeof errObj.message === "string" && errObj.message.trim()) {
+      upstreamMessage = errObj.message;
     }
-  } catch {
-    // Raw message is not pure JSON
+    if (typeof errObj.code === "string") {
+      parsedCode = errObj.code;
+    }
+    if (typeof errObj.resetAt === "string" && !Number.isNaN(Date.parse(errObj.resetAt))) {
+      parsedResetAt = errObj.resetAt;
+    }
+    if (typeof errObj.limit === "number" && Number.isFinite(errObj.limit)) {
+      parsedLimit = errObj.limit;
+    }
   }
 
   if (rawMessage.includes("API_KEY_INVALID") || rawMessage.includes("PERMISSION_DENIED")) {
     return {
-      status: 403,
-      message: "Gemini API key permission denied or invalid. Please check your key in Settings > Secrets.",
+      status: 503,
+      message: "The voice studio is temporarily unavailable. Please try again later.",
     };
   }
 
-  if (rawMessage.includes("RESOURCE_EXHAUSTED") || parsedStatus === 429) {
-    const isDailyFreeTier =
-      upstreamMessage.includes("free_tier_requests") ||
-      upstreamMessage.includes("per day") ||
-      /\d+h\d+m/i.test(upstreamMessage);
+  if (
+    parsedCode === "DAILY_QUOTA_EXHAUSTED" ||
+    rawMessage.includes("DAILY_QUOTA_EXHAUSTED") ||
+    rawMessage.includes("RESOURCE_EXHAUSTED") ||
+    parsedStatus === 429
+  ) {
+    const isPerMinute =
+      /per\s*minute|PerMinute/i.test(rawMessage) ||
+      /per\s*minute|PerMinute/i.test(upstreamMessage);
+    const isDailyExhausted =
+      parsedCode === "DAILY_QUOTA_EXHAUSTED" ||
+      rawMessage.includes("DAILY_QUOTA_EXHAUSTED") ||
+      (!isPerMinute &&
+        (/per\s*day|PerDay/i.test(rawMessage) || /\d+h\d+m/i.test(upstreamMessage)));
 
     const hmsMatch = upstreamMessage.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s/i);
-    if (isDailyFreeTier) {
-      const hours = hmsMatch?.[1] ? `${hmsMatch[1]}h ` : "";
-      const mins = hmsMatch?.[2] ? `${hmsMatch[2]}m` : "";
-      const resetNote = hours || mins ? ` (resets in ~${(hours + mins).trim()})` : "";
+    if (isDailyExhausted) {
+      let resetAt = parsedResetAt;
+      if (!resetAt && hmsMatch) {
+        const hoursNum = Number(hmsMatch[1] || 0);
+        const minsNum = Number(hmsMatch[2] || 0);
+        const secsNum = Number(hmsMatch[3] || 0);
+        const delayMs = ((hoursNum * 60 + minsNum) * 60 + secsNum) * 1000;
+        if (delayMs > 0) {
+          resetAt = new Date(Date.now() + delayMs).toISOString();
+        }
+      }
+      if (!resetAt) {
+        resetAt = computeNextUtcMidnightIso();
+      }
+
       return {
         status: 429,
+        code: "DAILY_QUOTA_EXHAUSTED",
+        resetAt,
         quotaExhausted: true,
-        message: `Daily Free Tier limit reached (10 requests/day per Gemini TTS model)${resetNote}. Add a billing-enabled GEMINI_API_KEY in AI Studio Settings > Secrets to remove this daily cap.`,
+        message: "Voice booth is temporarily busy due to upstream API quota. Please try again later.",
       };
     }
 
     const secMatch = upstreamMessage.match(/retry in\s+([\d.]+)s/i);
-    const retryAfterSec = secMatch ? Math.min(120, Math.max(5, Math.ceil(Number(secMatch[1])))) : 15;
+    const retryAfterSec = secMatch ? Math.min(30, Math.max(5, Math.ceil(Number(secMatch[1])))) : 15;
     return {
       status: 429,
+      code: "RATE_LIMIT_EXCEEDED",
       retryAfterSec,
-      message: `Gemini TTS rate limit reached. Please wait ${retryAfterSec}s and try again, or switch to a billing-enabled API key in Settings > Secrets for higher quota.`,
+      message: `Narration booth is busy. Please wait ${retryAfterSec}s before recording the next take.`,
     };
   }
 
   if (rawMessage.includes("GEMINI_API_KEY is not configured")) {
     return {
-      status: 500,
-      message: "Server Gemini API key is not configured. Please verify Settings > Secrets.",
+      status: 503,
+      message: "Voice synthesis is temporarily unavailable. Please try again soon.",
     };
   }
 
@@ -161,13 +227,13 @@ function extractErrorDetails(err: unknown): {
   ) {
     return {
       status: 502,
-      message: "The speech service returned an empty or interrupted response. Please try again.",
+      message: "The speech service returned an interrupted response. Please try again.",
     };
   }
 
   return {
     status: parsedStatus >= 400 && parsedStatus < 600 ? parsedStatus : 500,
-    message: upstreamMessage || "Failed to synthesize speech.",
+    message: "Failed to process narration request. Please try again in a moment.",
   };
 }
 
@@ -185,26 +251,40 @@ function getCacheKey(
     .digest("hex");
 }
 
+type TtsModelName =
+  | "gemini-3.8-flash-tts"
+  | "gemini-3.8-flash-lite-tts"
+  | "gemini-2.5-flash-preview-tts";
+
 async function callTtsModel(
   ai: GoogleGenAI,
-  model: "gemini-3.8-flash-tts" | "gemini-3.8-flash-lite-tts",
+  model: TtsModelName,
   scriptText: string,
   voiceName: VoiceOption,
   styleDirective: string
 ): Promise<{ audioBase64: string; mimeType: string; modelUsed: string }> {
-  const response = await ai.models.generateContent({
-    model,
-    contents: [
-      {
-        role: "user",
-        parts: [
+  const partsPayload =
+    model === "gemini-2.5-flash-preview-tts"
+      ? [
+          {
+            text: `Read the following Nepali story verbatim in a warm, soulful, melancholic, intimate Nepali storyteller voice:\n\n${scriptText}`,
+          },
+        ]
+      : [
           {
             text: scriptText,
             speechMetadata: {
               style: styleDirective,
             },
           } as { text: string; speechMetadata?: { style?: string } },
-        ],
+        ];
+
+  const response = await ai.models.generateContent({
+    model,
+    contents: [
+      {
+        role: "user",
+        parts: partsPayload,
       },
     ],
     config: {
@@ -219,15 +299,34 @@ async function callTtsModel(
     },
   });
 
-  const part = response.candidates?.[0]?.content?.parts?.[0];
-  const audioBase64 = part?.inlineData?.data;
-  const mimeType = part?.inlineData?.mimeType || "audio/wav";
+  const parts = response.candidates?.[0]?.content?.parts ?? [];
+  const audioPart = parts.find((p) => Boolean(p?.inlineData?.data));
+  const audioBase64 = audioPart?.inlineData?.data;
+  const rawMimeType = audioPart?.inlineData?.mimeType || "audio/wav";
 
   if (!audioBase64) {
     throw new Error("The TTS model returned an empty audio response.");
   }
 
-  return { audioBase64, mimeType, modelUsed: model };
+  const rawBuf = Buffer.from(audioBase64, "base64");
+  if (
+    rawBuf.length < 12 ||
+    rawBuf.toString("ascii", 0, 4) !== "RIFF" ||
+    rawBuf.toString("ascii", 8, 12) !== "WAVE"
+  ) {
+    const rateMatch = rawMimeType.match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+    const wrappedWav = buildWavFromPcmChunks([
+      { sampleRate, numChannels: 1, bitsPerSample: 16, pcm: rawBuf },
+    ]);
+    return {
+      audioBase64: wrappedWav.toString("base64"),
+      mimeType: "audio/wav",
+      modelUsed: model,
+    };
+  }
+
+  return { audioBase64, mimeType: "audio/wav", modelUsed: model };
 }
 
 function extractWavPcm(wavBuffer: Buffer): {
@@ -301,7 +400,7 @@ function buildWavFromPcmChunks(
   return Buffer.concat([header, ...chunks.map((c) => c.pcm)]);
 }
 
-function splitScriptIntoChunks(text: string, maxChars = 3600): string[] {
+function splitScriptIntoChunks(text: string, maxChars = 4500): string[] {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) {
     return [trimmed];
@@ -354,40 +453,45 @@ async function synthesizeSingleChunk(
   voiceName: VoiceOption,
   styleDirective: string
 ): Promise<{ audioBase64: string; mimeType: string; modelUsed: string }> {
-  try {
-    return await callTtsModel(
-      ai,
-      "gemini-3.8-flash-tts",
-      chunkText,
-      voiceName,
-      styleDirective
-    );
-  } catch (err) {
-    const details = extractErrorDetails(err);
+  const models: TtsModelName[] = [
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts",
+  ];
 
-    if (details.status === 429) {
-      return await callTtsModel(
-        ai,
-        "gemini-3.8-flash-lite-tts",
-        chunkText,
-        voiceName,
-        styleDirective
-      );
+  let lastErr: unknown = null;
+  let shortestRetrySec: number | undefined;
+
+  for (const model of models) {
+    try {
+      return await callTtsModel(ai, model, chunkText, voiceName, styleDirective);
+    } catch (err) {
+      lastErr = err;
+      const details = extractErrorDetails(err);
+      if (details.status === 429 && !details.quotaExhausted && details.retryAfterSec) {
+        shortestRetrySec =
+          shortestRetrySec === undefined
+            ? details.retryAfterSec
+            : Math.min(shortestRetrySec, details.retryAfterSec);
+      }
+      if (details.status !== 429 && details.status < 500) {
+        throw err;
+      }
     }
-
-    if (details.status >= 500) {
-      await sleep(1000);
-      return await callTtsModel(
-        ai,
-        "gemini-3.8-flash-tts",
-        chunkText,
-        voiceName,
-        styleDirective
-      );
-    }
-
-    throw err;
   }
+
+  if (shortestRetrySec !== undefined && shortestRetrySec <= 22) {
+    await sleep((shortestRetrySec + 1) * 1000);
+    for (const model of ["gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts"] as TtsModelName[]) {
+      try {
+        return await callTtsModel(ai, model, chunkText, voiceName, styleDirective);
+      } catch (retryErr) {
+        lastErr = retryErr;
+      }
+    }
+  }
+
+  throw lastErr ?? new Error("Speech synthesis failed.");
 }
 
 async function generateTtsWithRetry(
@@ -445,11 +549,60 @@ async function generateTtsWithRetry(
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "5mb" }));
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, model: "gemini-3.8-flash-tts" });
+  });
+
+  app.get("/google235a36eb0761de4d.html", (_req, res) => {
+    res.type("text/html; charset=utf-8").send("google-site-verification: google235a36eb0761de4d.html");
+  });
+
+  app.get("/ads.txt", (_req, res) => {
+    res
+      .type("text/plain; charset=utf-8")
+      .send("google.com, pub-7362174800397347, DIRECT, f08c47fec0942fa0\n");
+  });
+
+  app.get("/robots.txt", (req, res) => {
+    const forwardedHost = req.headers["x-forwarded-host"];
+    const host = (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+    const forwardedProto = req.headers["x-forwarded-proto"];
+    const proto = (Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto) || "https";
+    const origin =
+      host && !host.startsWith("127.0.0.1") && !host.startsWith("localhost")
+        ? `${proto}://${host}`
+        : "https://prathamdulalkatha-swar.ai.studio";
+
+    res
+      .type("text/plain; charset=utf-8")
+      .send(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${origin}/sitemap.xml\n`);
+  });
+
+  app.get("/sitemap.xml", (req, res) => {
+    const forwardedHost = req.headers["x-forwarded-host"];
+    const host = (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+    const forwardedProto = req.headers["x-forwarded-proto"];
+    const proto = (Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto) || "https";
+    const origin =
+      host && !host.startsWith("127.0.0.1") && !host.startsWith("localhost")
+        ? `${proto}://${host}`
+        : "https://prathamdulalkatha-swar.ai.studio";
+
+    res.type("application/xml; charset=utf-8").send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+        `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+        `  <url>\n` +
+        `    <loc>${origin}/</loc>\n` +
+        `    <lastmod>2026-12-03</lastmod>\n` +
+        `    <changefreq>weekly</changefreq>\n` +
+        `    <priority>1.0</priority>\n` +
+        `  </url>\n` +
+        `</urlset>\n`
+    );
   });
 
   app.get("/.well-known/assetlinks.json", (_req, res) => {
@@ -487,13 +640,6 @@ async function startServer() {
         return;
       }
 
-      if (text.length > 12000) {
-        res.status(400).json({
-          error: "Script exceeds 12,000 characters. Please narrate in smaller chapters or paragraphs.",
-        });
-        return;
-      }
-
       const selectedVoice: VoiceOption = ALLOWED_VOICES.has(voiceName) ? voiceName : "Charon";
       const styleDirective = buildStyleDirective(pacing, depth, customNote);
 
@@ -526,10 +672,31 @@ async function startServer() {
       });
     } catch (err) {
       const details = extractErrorDetails(err);
+      if (details.quotaExhausted || details.code === "DAILY_QUOTA_EXHAUSTED") {
+        const resetAt = details.resetAt || computeNextUtcMidnightIso();
+        res.status(429).json({
+          error: {
+            code: "DAILY_QUOTA_EXHAUSTED",
+            resetAt,
+            ...(typeof details.limit === "number" ? { limit: details.limit } : {}),
+            message: details.message,
+          },
+        });
+        return;
+      }
+      if (details.status === 429 || details.code === "RATE_LIMIT_EXCEEDED") {
+        const retryAfterSeconds = details.retryAfterSec ?? 15;
+        res.status(429).json({
+          error: {
+            code: "RATE_LIMIT_EXCEEDED",
+            retryAfterSeconds,
+            message: details.message,
+          },
+        });
+        return;
+      }
       res.status(details.status).json({
         error: details.message,
-        ...(details.retryAfterSec ? { retryAfterSec: details.retryAfterSec } : {}),
-        ...(details.quotaExhausted ? { quotaExhausted: true } : {}),
       });
     }
   });
@@ -582,10 +749,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, "dist");
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith("sw.js") || filePath.endsWith("index.html")) {
+            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          } else if (filePath.endsWith(".webmanifest")) {
+            res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      })
+    );
     app.get("*", (_req, res) => {
       const indexFile = path.join(distDir, "index.html");
       if (fs.existsSync(indexFile)) {
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         res.sendFile(indexFile);
       } else {
         res.status(404).send("Application build not found.");

@@ -11,13 +11,16 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    const hasMatchMedia = typeof window.matchMedia === "function";
     const isStandalone =
-      window.matchMedia("(display-mode: standalone)").matches ||
+      (hasMatchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(isStandalone);
 
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(userAgent));
+    const userAgent = (window.navigator.userAgent || "").toLowerCase();
+    const isIpadOS =
+      window.navigator.platform === "MacIntel" && window.navigator.maxTouchPoints > 1;
+    setIsIOS(/iphone|ipad|ipod/.test(userAgent) || isIpadOS);
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();

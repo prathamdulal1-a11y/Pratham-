@@ -13,6 +13,14 @@
     color: #F4F4F5;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    padding-bottom: env(safe-area-inset-bottom);
+    overflow-x: clip;
   }
 
   @media (prefers-reduced-motion: reduce) {

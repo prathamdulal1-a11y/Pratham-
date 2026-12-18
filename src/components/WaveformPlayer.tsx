@@ -10,6 +10,32 @@ interface WaveformPlayerProps {
 
 const SPEED_STEPS = [0.85, 1.0, 1.1] as const;
 
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  if (typeof ctx.roundRect === "function") {
+    ctx.roundRect(x, y, w, h, radius);
+  } else {
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+  }
+}
+
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
   const mins = Math.floor(seconds / 60);
@@ -48,6 +74,12 @@ export function WaveformPlayer({
     const renderFrame = () => {
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        if (isPlaying) {
+          rafRef.current = requestAnimationFrame(renderFrame);
+        }
+        return;
+      }
       if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
         canvas.width = Math.floor(rect.width * dpr);
         canvas.height = Math.floor(rect.height * dpr);
@@ -103,8 +135,7 @@ export function WaveformPlayer({
         }
 
         const radius = Math.min(barWidth / 2, 2 * dpr);
-        ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barHeight, radius);
+        drawRoundedRect(ctx, x, y, barWidth, barHeight, radius);
         ctx.fill();
       }
 
@@ -244,6 +275,8 @@ export function WaveformPlayer({
     <div className="space-y-4">
       <audio
         ref={audioRef}
+        playsInline
+        preload="metadata"
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration;
           setDuration(d);

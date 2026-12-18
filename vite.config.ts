@@ -12,16 +12,9 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon.ico',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
         manifest: {
           id: '/',
-          name: 'Katha Swar',
+          name: 'Katha Swar by Pratham Dulal',
           short_name: 'Katha Swar',
           description:
             'An intimate Nepali love-story voice studio powered by Gemini 3.8 Flash TTS for melancholic, soulful storytelling.',
@@ -59,7 +52,20 @@ export default defineConfig(() => {
         workbox: {
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/\.well-known\//],
+          globIgnores: [
+            '**/assets/aistudio/*.html',
+            '**/google*.html',
+            '**/assets/aistudio/file_0000000079fc821085ad4fa5c0317ba3_c4af7320.png',
+            '**/assets/aistudio/Screenshot_*',
+          ],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/\.well-known\//,
+            /^\/google[a-z0-9]+\.html$/i,
+            /^\/ads\.txt$/i,
+            /^\/robots\.txt$/i,
+            /^\/sitemap\.xml$/i,
+          ],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*/i,
@@ -120,6 +126,10 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      target: ['es2020', 'safari14'],
+      cssTarget: ['chrome90', 'safari14'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
